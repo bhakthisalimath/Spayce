@@ -10,13 +10,15 @@ import pandas as pd
 import streamlink
 
 from core.anomaly import detect_anomalies
-from core.detector import PersonDetector, draw_detections
+from core.detector import draw_detections
+from core.p2pnet_detector import P2PNetDetector
 from core.heatmap import build_heatmap_overlay, overlay_heatmap
 from core.metrics import compute_avg_speed, compute_clustering_pressure, compute_direction_consistency, compute_people_density
+from core.prediction import BiModalPredictor
 from core.recommendations import build_alerts, build_recommendations
 from core.risk import compute_crowd_stress_risk, predict_crowd_stress_risk
 from core.utils import ensure_dir
-from core.zones import build_default_zones, build_zones_from_normalized, compute_zone_metrics, draw_zones
+from core.zones import build_default_zones, build_zones_from_normalized, compute_zone_metrics, draw_zones, draw_warning_banner, draw_status_strip, draw_prediction_detail
 
 
 def _open_video_writer(path: Path, fps: float, frame_size: tuple[int, int]) -> cv2.VideoWriter:
@@ -33,10 +35,12 @@ def process_video_file(
     enable_multi_camera: bool = False,
     confidence: float = 0.35,
     sample_stride: int = 1,
+    show_boxes: bool = False,
+    max_capacity: int = 10,
     frame_callback: Any | None = None,
     normalized_zones: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    detector = PersonDetector()
+    detector = P2PNetDetector()
     track_history: dict[int, list[tuple[int, int]]] = {}
 
     cap = cv2.VideoCapture(str(input_path))
@@ -56,6 +60,11 @@ def process_video_file(
         else:
             zones = build_default_zones(frame_width, frame_height)
 
+    # Initialize BINTS-inspired bi-modal predictor
+    zone_names = [z["name"] for z in zones] if zones else []
+    zone_types = {z["name"]: z["type"] for z in zones} if zones else {}
+    bimodal_predictor = BiModalPredictor(zone_names=zone_names, zone_types=zone_types, critical_density_per_zone=max_capacity)
+
     processed_dir = ensure_dir(root_dir / "outputs" / "processed")
     session_id = uuid.uuid4().hex[:8]
     out_path = processed_dir / f"{input_path.stem}_{session_id}_processed.mp4"
@@ -66,6 +75,10 @@ def process_video_file(
     latest_alerts: list[str] = []
     latest_recommendations: list[str] = []
     latest_zone_metrics: list[dict[str, Any]] = []
+    latest_zone_predictions: dict[str, Any] = {}
+    peak_zone_metrics: list[dict[str, Any]] = []
+    peak_zone_total_count = 0
+    peak_zone_predictions: dict[str, Any] = {}
     previous_density = 0.0
     risk_history: list[float] = []
     bottleneck_risk_history: list[float] = []
@@ -73,16 +86,19 @@ def process_video_file(
     tracking_quality = _init_tracking_quality()
 
     frame_idx = 0
+
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         frame_idx += 1
         if sample_stride > 1 and frame_idx % sample_stride != 0:
-            writer.write(frame)
+            if writer: writer.write(frame)
             continue
 
-        tracked_people = detector.track_people(frame, confidence=confidence)
+        # --- MERGED DETECTION: tracker + SAHI gap-fill (cached every 3 frames) ---
+        tracked_people = detector.detect_and_track(frame, confidence=confidence)
+
         _update_track_history(track_history, tracked_people)
         _update_tracking_quality(tracking_quality, tracked_people)
         direction_counts = _direction_distribution(tracked_people)
@@ -96,6 +112,66 @@ def process_video_file(
         cluster_pressure = compute_clustering_pressure(tracked_people)
 
         zone_metrics = compute_zone_metrics(zones, tracked_people, frame_area) if zones else []
+
+        # Bi-modal prediction (BINTS-inspired)
+        if zones:
+            bimodal_predictor.update(tracked_people, zones)
+            zone_predictions = bimodal_predictor.predict()
+        else:
+            zone_predictions = {}
+        latest_zone_predictions = zone_predictions
+        # === Frame-by-frame CSV logging for prediction validation ===
+        import csv, os
+        from datetime import datetime as _dt
+        log_dir = os.path.join(str(root_dir), "outputs", "logs", f"{input_path.stem}_{session_id}")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "frame_log.csv")
+        write_header = not os.path.exists(log_path) or frame_idx <= 1
+        with open(log_path, "a" if not write_header else "w", newline="") as f:
+            csv_w = csv.writer(f)
+            if write_header:
+                csv_w.writerow([
+                    "frame", "time_s", "zone", "people_count", "avg_speed",
+                    "density", "cluster_pressure",
+                    "pred_density", "pred_slope", "pred_trend",
+                    "pred_ttc", "pred_net_flow", "pred_spatial_pressure",
+                    "current_risk", "predicted_risk", "model_trained", "training_loss",
+                    "nn_prediction",
+                ])
+            current_risk = 0
+            pred_risk = 0
+            if zone_predictions:
+                for zname, zp in zone_predictions.items():
+                    csv_w.writerow([
+                        frame_idx, round(frame_idx / fps, 2), zname, people_count, round(avg_speed, 3),
+                        round(density, 5), round(cluster_pressure, 3),
+                        round(zp.get("predicted_density", 0), 2),
+                        round(zp.get("density_trend_slope", 0), 4),
+                        zp.get("risk_trend", ""),
+                        zp.get("time_to_critical", ""),
+                        round(zp.get("net_flow", 0), 3),
+                        round(zp.get("spatial_pressure", 0), 3),
+                        round(current_risk, 4), round(pred_risk, 4),
+                        zp.get("model_trained", ""), zp.get("training_loss", ""), zp.get("nn_prediction", ""),
+                    ])
+            else:
+                csv_w.writerow([
+                    frame_idx, round(frame_idx / fps, 2), "none", people_count, round(avg_speed, 3),
+                    round(density, 5), round(cluster_pressure, 3),
+                    0, 0, "", "", 0, 0, round(current_risk, 4), round(pred_risk, 4), "", "", "",
+                ])
+
+        # Track peak zone metrics (busiest frame, not last frame)
+        current_zone_total = sum(z["count"] for z in zone_metrics) if zone_metrics else 0
+        if current_zone_total > peak_zone_total_count:
+            peak_zone_total_count = current_zone_total
+            peak_zone_metrics = [dict(z) for z in zone_metrics]
+            # Only store peak predictions if predictor has warmed up
+            if zone_predictions and any(
+                zp.get("current_density", 0) > 0 for zp in zone_predictions.values()
+            ):
+                peak_zone_predictions = dict(zone_predictions)
+
         max_zone_risk = max((z["local_risk"] for z in zone_metrics), default=0.0)
         max_zone_density = max((z["local_density"] for z in zone_metrics), default=0.0)
         bottleneck_risk = max((z["local_risk"] for z in zone_metrics if z["zone_type"] == "bottleneck"), default=0.0)
@@ -128,35 +204,66 @@ def process_video_file(
         latest_alerts = build_alerts(risk_obj["risk_level"], predicted_risk, anomalies, zone_metrics)
         if predicted_bottleneck_risk >= 0.65:
             latest_alerts.append("Predicted bottleneck escalation in next 15 seconds.")
+
+        # Add bi-modal prediction alerts
+        for zname, zpred in zone_predictions.items():
+            if zpred.get("time_to_critical") is not None and zpred["time_to_critical"] < 60:
+                latest_alerts.append(
+                    f"BIMODAL: {zname} predicted critical in {zpred['time_to_critical']:.0f}s"
+                    f" (inflow from {zpred.get('primary_inflow_source', 'unknown')})"
+                )
+            if zpred.get("cross_modal_alert"):
+                latest_alerts.append(f"BIMODAL: Unusual density-flow divergence at {zname}")
+            if zpred.get("risk_trend") == "rapidly_increasing":
+                latest_alerts.append(f"BIMODAL: {zname} density rapidly increasing")
+
         latest_recommendations = build_recommendations(latest_alerts, zone_metrics)
         latest_zone_metrics = zone_metrics
 
-        annotated = draw_detections(frame, tracked_people)
+        annotated = draw_detections(frame, tracked_people) if show_boxes else frame.copy()
         if show_heatmap and centroids:
             heat = build_heatmap_overlay(frame.shape, centroids)
             annotated = overlay_heatmap(annotated, heat)
-        if zones:
-            draw_zones(annotated, zones)
 
-        cv2.putText(
-            annotated,
-            f"Crowd Stress Risk: {current_risk:.2f} | Predicted: {predicted_risk:.2f}",
-            (16, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        # Compute per-zone direction for display
+        zone_directions = {}
+        for zone in zones:
+            zname = zone["name"]
+            x1z, y1z, x2z, y2z = zone["rect"]
+            zone_people = [p for p in tracked_people if x1z <= p["centroid"][0] <= x2z and y1z <= p["centroid"][1] <= y2z]
+            dir_counts = {}
+            for p in zone_people:
+                traj = p.get("trajectory", [])
+                if len(traj) >= 2:
+                    dx = traj[-1][0] - traj[-2][0]
+                    dy = traj[-1][1] - traj[-2][1]
+                    if abs(dx) < 2 and abs(dy) < 2:
+                        d = "STILL"
+                    elif abs(dx) >= abs(dy):
+                        d = "EAST" if dx > 0 else "WEST"
+                    else:
+                        d = "SOUTH" if dy > 0 else "NORTH"
+                    dir_counts[d] = dir_counts.get(d, 0) + 1
+            if dir_counts:
+                zone_directions[zname] = max(dir_counts, key=dir_counts.get)
+
+        if zones:
+            draw_zones(annotated, zones, zone_metrics=zone_metrics, max_capacity=max_capacity, dominant_directions=zone_directions)
+
+        # --- Operator HUD ---
+        danger_zones = [zm["zone"] for zm in zone_metrics if zm["count"] >= max_capacity - 1]
+        y_cursor = draw_warning_banner(annotated, danger_zones, frame_width, zone_predictions=zone_predictions)
+        y_cursor = draw_status_strip(annotated, people_count, zone_metrics, max_capacity, frame_width, y_start=y_cursor)
+        if show_boxes:  # Detail mode: show prediction info
+            draw_prediction_detail(annotated, zone_predictions, y_start=y_cursor)
 
         if enable_multi_camera:
-            # Demo-only mocked split screen using repeated feed.
             resized = cv2.resize(annotated, (frame_width // 2, frame_height // 2))
             top = np.hstack([resized, resized])
             bottom = np.hstack([resized, resized])
             annotated = cv2.resize(np.vstack([top, bottom]), frame_size)
 
-        writer.write(annotated)
+        if writer: writer.write(annotated)
         if frame_callback is not None:
             frame_callback(
                 annotated,
@@ -186,12 +293,16 @@ def process_video_file(
                 "lost_tracks": tracking_quality["lost_tracks"],
                 "recovered_tracks": tracking_quality["recovered_tracks"],
                 "tracking_stability": _tracking_stability(tracking_quality),
+                "bimodal_predicted_risk": max(
+                    (zp.get("predicted_density", 0) for zp in zone_predictions.values()),
+                    default=0.0,
+                ) if zone_predictions else 0.0,
             }
         )
         previous_density = density
 
     cap.release()
-    writer.release()
+    if writer: writer.release()
 
     timeline_df = pd.DataFrame(timeline_rows)
     if timeline_df.empty:
@@ -215,6 +326,7 @@ def process_video_file(
                     "lost_tracks": 0,
                     "recovered_tracks": 0,
                     "tracking_stability": 1.0,
+                    "bimodal_predicted_risk": 0.0,
                 }
             ]
         )
@@ -242,12 +354,15 @@ def process_video_file(
         "lost_tracks": int(timeline_df["lost_tracks"].iloc[-1]),
         "recovered_tracks": int(timeline_df["recovered_tracks"].iloc[-1]),
         "tracking_stability": float(timeline_df["tracking_stability"].iloc[-1]),
+        "zone_predictions": latest_zone_predictions if latest_zone_predictions else peak_zone_predictions,
+        "flow_matrix": bimodal_predictor.get_flow_matrix() if zones else {},
     }
     return {
         "summary": summary,
         "alerts": latest_alerts,
         "recommendations": latest_recommendations,
         "zone_snapshots": latest_zone_metrics,
+        "peak_zone_snapshots": peak_zone_metrics if peak_zone_metrics else latest_zone_metrics,
         "timeline_df": timeline_df if show_trends else pd.DataFrame(),
         "anomalies": all_anomalies,
         "processed_video_path": str(out_path),
@@ -294,11 +409,15 @@ def init_live_state(
         else:
             zones = build_default_zones(frame_width, frame_height)
 
+    # Initialize BINTS-inspired bi-modal predictor for livestream
+    zone_names = [z["name"] for z in zones] if zones else []
+    zone_types = {z["name"]: z["type"] for z in zones} if zones else {}
+
     return {
         "source": stream_source,
         "stream_url": stream_url,
         "cap": cap,
-        "detector": PersonDetector(),
+        "detector":  P2PNetDetector(),
         "track_history": {},
         "tracking_quality": _init_tracking_quality(),
         "flow_state": _init_flow_state(),
@@ -316,7 +435,8 @@ def init_live_state(
         "latest_alerts": [],
         "latest_recommendations": [],
         "latest_zone_metrics": [],
-    }
+        "bimodal_predictor": BiModalPredictor(zone_names=zone_names, zone_types=zone_types, critical_density_per_zone=controls.get("max_capacity", 10)),
+        }
 
 
 def process_live_frame(
@@ -330,19 +450,31 @@ def process_live_frame(
     state["frame_idx"] += 1
     state["last_frame_bgr"] = frame.copy()
 
-    tracked_people = state["detector"].track_people(frame, confidence=controls["confidence"])
+    # --- MERGED DETECTION: tracker + SAHI gap-fill (cached every 3 frames) ---
+    tracked_people = state["detector"].detect_and_track(
+        frame, confidence=controls["confidence"]
+    )
+    people_count = len(tracked_people)
+
     _update_track_history(state["track_history"], tracked_people)
     _update_tracking_quality(state["tracking_quality"], tracked_people)
     direction_counts = _direction_distribution(tracked_people)
     entry_exit = _update_flow_counters(tracked_people, state["frame_width"], state["frame_height"], state["flow_state"])
     centroids = [p["centroid"] for p in tracked_people]
-    people_count = len(tracked_people)
     density = compute_people_density(people_count, state["frame_area"])
     avg_speed = compute_avg_speed(tracked_people)
     dir_consistency = compute_direction_consistency(tracked_people)
     cluster_pressure = compute_clustering_pressure(tracked_people)
 
     zone_metrics = compute_zone_metrics(state["zones"], tracked_people, state["frame_area"]) if state["zones"] else []
+
+    # Bi-modal prediction (BINTS-inspired)
+    if state["zones"]:
+        state["bimodal_predictor"].update(tracked_people, state["zones"])
+        zone_predictions = state["bimodal_predictor"].predict()
+    else:
+        zone_predictions = {}
+
     max_zone_risk = max((z["local_risk"] for z in zone_metrics), default=0.0)
     max_zone_density = max((z["local_density"] for z in zone_metrics), default=0.0)
     bottleneck_risk = max((z["local_risk"] for z in zone_metrics if z["zone_type"] == "bottleneck"), default=0.0)
@@ -374,25 +506,59 @@ def process_live_frame(
     state["latest_alerts"] = build_alerts(risk_obj["risk_level"], predicted_risk, anomalies, zone_metrics)
     if predicted_bottleneck_risk >= 0.65:
         state["latest_alerts"].append("Predicted bottleneck escalation in next 15 seconds.")
+
+    # Add bi-modal prediction alerts
+    for zname, zpred in zone_predictions.items():
+        if zpred.get("time_to_critical") is not None and zpred["time_to_critical"] < 60:
+            state["latest_alerts"].append(
+                f"BIMODAL: {zname} predicted critical in {zpred['time_to_critical']:.0f}s"
+                f" (inflow from {zpred.get('primary_inflow_source', 'unknown')})"
+            )
+        if zpred.get("cross_modal_alert"):
+            state["latest_alerts"].append(f"BIMODAL: Unusual density-flow divergence at {zname}")
+        if zpred.get("risk_trend") == "rapidly_increasing":
+            state["latest_alerts"].append(f"BIMODAL: {zname} density rapidly increasing")
+
     state["latest_recommendations"] = build_recommendations(state["latest_alerts"], zone_metrics)
     state["latest_zone_metrics"] = zone_metrics
 
-    annotated = draw_detections(frame, tracked_people)
+    annotated = draw_detections(frame, tracked_people) if controls.get("show_boxes", False) else frame.copy()
     if controls["show_heatmap"] and centroids:
         heat = build_heatmap_overlay(frame.shape, centroids)
         annotated = overlay_heatmap(annotated, heat)
+
+    # Compute per-zone direction for live display
+    zone_directions = {}
+    for zone in state["zones"]:
+        zname = zone["name"]
+        x1z, y1z, x2z, y2z = zone["rect"]
+        zone_people = [p for p in tracked_people if x1z <= p["centroid"][0] <= x2z and y1z <= p["centroid"][1] <= y2z]
+        dir_counts = {}
+        for p in zone_people:
+            traj = p.get("trajectory", [])
+            if len(traj) >= 2:
+                dx = traj[-1][0] - traj[-2][0]
+                dy = traj[-1][1] - traj[-2][1]
+                if abs(dx) < 2 and abs(dy) < 2:
+                    d = "STILL"
+                elif abs(dx) >= abs(dy):
+                    d = "EAST" if dx > 0 else "WEST"
+                else:
+                    d = "SOUTH" if dy > 0 else "NORTH"
+                dir_counts[d] = dir_counts.get(d, 0) + 1
+        if dir_counts:
+            zone_directions[zname] = max(dir_counts, key=dir_counts.get)
+
     if state["zones"]:
-        draw_zones(annotated, state["zones"])
-    cv2.putText(
-        annotated,
-        f"Crowd Stress Risk: {current_risk:.2f} | Predicted: {predicted_risk:.2f}",
-        (16, 30),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 255, 255),
-        2,
-        cv2.LINE_AA,
-    )
+        draw_zones(annotated, state["zones"], zone_metrics=zone_metrics, max_capacity=controls.get("max_capacity", 10), dominant_directions=zone_directions)
+
+    # --- Operator HUD (live) ---
+    mc = controls.get("max_capacity", 10)
+    danger_zones = [zm["zone"] for zm in zone_metrics if zm["count"] >= mc - 1]
+    y_cursor = draw_warning_banner(annotated, danger_zones, state["frame_width"], zone_predictions=zone_predictions)
+    y_cursor = draw_status_strip(annotated, people_count, zone_metrics, mc, state["frame_width"], y_start=y_cursor)
+    if controls.get("show_boxes", False):  # Detail mode
+        draw_prediction_detail(annotated, zone_predictions, y_start=y_cursor)
 
     state["timeline_rows"].append(
         {
@@ -414,6 +580,10 @@ def process_live_frame(
             "lost_tracks": state["tracking_quality"]["lost_tracks"],
             "recovered_tracks": state["tracking_quality"]["recovered_tracks"],
             "tracking_stability": _tracking_stability(state["tracking_quality"]),
+            "bimodal_predicted_risk": max(
+                (zp.get("predicted_density", 0) for zp in zone_predictions.values()),
+                default=0.0,
+            ) if zone_predictions else 0.0,
         }
     )
     state["previous_density"] = density
@@ -424,6 +594,7 @@ def process_live_frame(
         "current_risk": current_risk,
         "predicted_risk": predicted_risk,
         "predicted_bottleneck_risk": predicted_bottleneck_risk,
+        "zone_predictions": zone_predictions,
     }
 
 
@@ -450,6 +621,7 @@ def live_state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
                     "lost_tracks": 0,
                     "recovered_tracks": 0,
                     "tracking_stability": 1.0,
+                    "bimodal_predicted_risk": 0.0,
                 }
             ]
         )
@@ -475,12 +647,15 @@ def live_state_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         "lost_tracks": int(timeline_df["lost_tracks"].iloc[-1]),
         "recovered_tracks": int(timeline_df["recovered_tracks"].iloc[-1]),
         "tracking_stability": float(timeline_df["tracking_stability"].iloc[-1]),
+        "zone_predictions": state["bimodal_predictor"].predict() if state.get("bimodal_predictor") else {},
+        "flow_matrix": state["bimodal_predictor"].get_flow_matrix() if state.get("bimodal_predictor") else {},
     }
     return {
         "summary": summary,
         "alerts": state["latest_alerts"],
         "recommendations": state["latest_recommendations"],
         "zone_snapshots": state["latest_zone_metrics"],
+        "peak_zone_snapshots": state["latest_zone_metrics"],
         "timeline_df": timeline_df,
         "anomalies": state["all_anomalies"],
         "processed_video_path": "",
@@ -491,7 +666,9 @@ def _update_track_history(track_history: dict[int, list[tuple[int, int]]], track
     for person in tracked_people:
         tid = int(person.get("track_id", -1))
         if tid < 0:
-            person["trajectory"] = [person["centroid"]]
+            # SAHI-only detection — no persistent track, use single-frame trajectory
+            if "trajectory" not in person:
+                person["trajectory"] = [person["centroid"]]
             continue
         history = track_history.setdefault(tid, [])
         history.append(person["centroid"])
@@ -546,6 +723,7 @@ def _init_tracking_quality() -> dict[str, Any]:
 
 
 def _update_tracking_quality(tracking_quality: dict[str, Any], tracked_people: list[dict[str, Any]]) -> None:
+    # Only count real tracked IDs (>= 0), ignore SAHI fills (negative IDs)
     current_points = {int(p["track_id"]): p["centroid"] for p in tracked_people if int(p.get("track_id", -1)) >= 0}
     current_ids = set(current_points.keys())
     prev_ids = tracking_quality["prev_ids"]
@@ -611,7 +789,7 @@ def _update_flow_counters(
     for person in tracked_people:
         tid = int(person.get("track_id", -1))
         if tid < 0:
-            continue
+            continue  # Skip SAHI fills — no stable ID for flow counting
         trajectory = person.get("trajectory", [])
         if len(trajectory) < 2:
             continue

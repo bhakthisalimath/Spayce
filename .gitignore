@@ -1,1 +1,25 @@
+# Python / environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Generated outputs (processed videos, frame logs, reports)
+outputs/
+
+# Raw footage: keep videos local, only the folder placeholder is tracked
+data/sample_videos/*
+!data/sample_videos/.gitkeep
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# Third-party P2PNet code and weights: academic-use licence, fetched per README
+third_party/
 BINTS/
+*.pth

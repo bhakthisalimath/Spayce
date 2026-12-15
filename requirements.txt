@@ -1,9 +1,21 @@
-streamlit
-opencv-python
-ultralytics
-numpy
-pandas
-plotly
-reportlab
-pytest
-streamlink
+# Versions tested with Python 3.13 on macOS (CPU only).
+streamlit==1.55.0
+opencv-python==4.11.0.86
+numpy==2.4.3
+pandas==2.3.3
+plotly==6.6.0
+reportlab==4.4.10
+pillow==12.1.1
+scipy==1.17.1
+streamlink==8.2.1
+
+# P2PNet inference (people counting)
+torch==2.11.0
+torchvision==0.26.0
+
+# Still imported by core/detector.py (drawing helpers and the legacy YOLO path)
+ultralytics==8.4.27
+sahi==0.11.36
+
+# Tests
+pytest==9.0.2
